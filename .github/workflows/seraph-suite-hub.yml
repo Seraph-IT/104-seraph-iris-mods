@@ -80,7 +80,9 @@ on:
     secrets:
       DEFECTDOJO_URL:
         required: false
-      DEFECTDOJO_API_TOKEN:
+      # Eigenes Import-Konto svc-dd-hub-import (Writer nur auf dem Produkt der Hub-Eingabe produkt), nicht der alte
+      # gemeinsame DEFECTDOJO_API_TOKEN, den lesen alte PR-Koepfe mit der frueheren security.yml (Hermes 12.12.2026).
+      DEFECTDOJO_HUB_TOKEN:
         required: false
       DEPENDENCYTRACK_URL:
         required: false
@@ -992,7 +994,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           DD_URL: ${{ secrets.DEFECTDOJO_URL }}
-          DD_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          DD_TOKEN: ${{ secrets.DEFECTDOJO_HUB_TOKEN }}
           PRODUKT: ${{ inputs.produkt }}
           PRODUKT_TYP: ${{ inputs.produkt_typ }}
           ENGAGEMENT: ${{ github.event.repository.name }}
@@ -1001,7 +1003,7 @@ jobs:
         run: |
           set -uo pipefail
           [ -n "${DD_URL:-}" ] && [ -n "${DD_TOKEN:-}" ] \
-            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_API_TOKEN fehlt"; exit 1; }
+            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_HUB_TOKEN fehlt"; exit 1; }
           berichte="
           semgrep-report.json|Semgrep JSON Report|Semgrep|sast-semgrep
           bandit-report.json|Bandit Scan|Bandit|sast-bandit
@@ -1075,7 +1077,7 @@ jobs:
           CR_TROCKEN: ${{ inputs.coderabbit_trockenlauf }}
           GITHUB_TOKEN: ${{ secrets.CODERABBIT_GITHUB_TOKEN }}
           DD_URL: ${{ secrets.DEFECTDOJO_URL }}
-          DD_TOKEN: ${{ secrets.DEFECTDOJO_API_TOKEN }}
+          DD_TOKEN: ${{ secrets.DEFECTDOJO_HUB_TOKEN }}
           PRODUKT: ${{ inputs.produkt }}
           PRODUKT_TYP: ${{ inputs.produkt_typ }}
           COMMIT: ${{ github.sha }}
@@ -1084,7 +1086,7 @@ jobs:
           set -uo pipefail
           [ -n "${CR_REPO:-}" ] || { echo "CodeRabbit: coderabbit_repo leer, aus"; exit 0; }
           [ -n "${DD_URL:-}" ] && [ -n "${DD_TOKEN:-}" ] \
-            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_API_TOKEN fehlt"; exit 1; }
+            || { echo "::error::DEFECTDOJO_URL oder DEFECTDOJO_HUB_TOKEN fehlt"; exit 1; }
           [ -n "${GITHUB_TOKEN:-}" ] || { echo "::error::CODERABBIT_GITHUB_TOKEN fehlt (Lesen auf PRs)"; exit 1; }
           ENGAGEMENT="${CR_REPO##*/}"
           cat > /tmp/coderabbit_nach_dojo.py <<'PY'
