@@ -71,6 +71,10 @@ on:
         description: "Optional: .sln oder .csproj fuer Security Code Scan (baut selbst). Leer = aus."
         type: string
         default: ""
+      lockpflicht_blockierend:
+        description: "Optional: ja = Python-Manifest ohne Lockfile macht den Job rot. Leer = nur Meldung."
+        type: string
+        default: ""
       produkt:
         description: "DefectDojo-Produkt (muss zum bestehenden Produkttyp passen)."
         type: string
@@ -1493,6 +1497,116 @@ jobs:
             hadolint-report.json
             hadolint-report.json.vollstaendig
 
+  sca-lockpflicht:
+    name: Lockfile-Pflicht (Python)
+    runs-on: [self-hosted, gitea-runner]
+    timeout-minutes: 10
+    # Hermes 22.12.2026: Trivy fs und osv-scanner lesen Lockfiles, aber keine pyproject.toml. Ein Python-Manifest ohne
+    # Lockfile bleibt fuer beide unsichtbar (106 selbst: 21 Funde in starlette ungesehen). Der Job meldet je Manifest
+    # einen Fund (Generic Findings Import, Mittel) und wird nicht rot. Rot nur mit lockpflicht_blockierend=ja.
+    # Er braucht kein Werkzeug und keine Netzverbindung.
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Arbeitsverzeichnis nicht leer
+        run: |
+          n=$(git ls-files | wc -l)
+          echo "Dateien im Checkout: ${n}"
+          [ "${n}" -gt 0 ] || { echo "::error::Checkout leer, Scanner wuerden 0 Dateien pruefen"; exit 1; }
+      - name: Lockfile-Pflicht pruefen
+        env:
+          BLOCKIEREND: ${{ inputs.lockpflicht_blockierend }}
+        run: |
+          set -uo pipefail
+          python3 - <<'PY'
+          import hashlib, json, os, subprocess, sys
+          from pathlib import PurePosixPath as P
+          try:
+              import tomllib
+          except ImportError:
+              tomllib = None
+          # Pfadteile, unter denen Manifeste nicht zum Repo-Code gehoeren (Fremdcode, Testdaten, Archiv).
+          AUS = {"node_modules", "vendor", "testdata", "fixtures", "tests", "test", "archive", "site-packages",
+                 ".venv", "venv"}
+          MANIFEST = ("pyproject.toml", "setup.py", "setup.cfg")
+          LOCK = {"requirements.txt", "poetry.lock", "uv.lock", "Pipfile.lock", "pdm.lock", "pylock.toml"}
+          # uv-Arbeitsbereiche haben ein Lock an der Wurzel fuer alle Mitglieder.
+          WURZEL_LOCK = {"uv.lock", "pylock.toml"}
+          dateien = [d for d in subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+                     .stdout.decode("utf-8").split("\0") if d]
+          dateien = [d for d in dateien if not AUS & set(P(d).parts[:-1])]
+          je_ordner: dict[str, set[str]] = {}
+          for d in dateien:
+              ordner = str(P(d).parent)
+              je_ordner.setdefault(ordner, set()).add(P(d).name)
+          kandidaten = sorted(o for o, n in je_ordner.items() if n & set(MANIFEST))
+
+          def vorfahren(o: str):
+              p = P(o)
+              return [str(x) for x in p.parents] if o != "." else []
+
+          def hat_abhaengigkeiten(ordner: str, namen: set[str]) -> bool:
+              if "pyproject.toml" not in namen:
+                  return True  # setup.py und setup.cfg: nicht ohne Ausfuehrung lesbar, also gelten sie als abhaengig
+              if tomllib is None:
+                  return True
+              try:
+                  d = tomllib.loads(open(str(P(ordner) / "pyproject.toml"), encoding="utf-8").read())
+              except (OSError, ValueError):
+                  return True
+              if (d.get("project") or {}).get("dependencies"):
+                  return True
+              poetry = ((d.get("tool") or {}).get("poetry") or {}).get("dependencies") or {}
+              if set(poetry) - {"python"}:
+                  return True
+              # Nur Werkzeugeinstellungen, oder dynamische Abhaengigkeiten: dynamic zaehlt als abhaengig.
+              return "dependencies" in ((d.get("project") or {}).get("dynamic") or [])
+
+          funde = []
+          for o in kandidaten:
+              namen = je_ordner[o]
+              nur_setup = not ("pyproject.toml" in namen)
+              # setup.py oder setup.cfg unter dem Ordner eines anderen Manifests sind Paketmetadaten desselben Projekts.
+              if nur_setup and any(v in kandidaten for v in vorfahren(o)):
+                  continue
+              if not hat_abhaengigkeiten(o, namen):
+                  continue
+              if namen & LOCK:
+                  continue
+              if any(je_ordner.get(v, set()) & WURZEL_LOCK for v in vorfahren(o)):
+                  continue
+              manifest = next(m for m in MANIFEST if m in namen)
+              pfad = manifest if o == "." else f"{o}/{manifest}"
+              funde.append({
+                  "title": f"Lockfile fehlt: {pfad}",
+                  "severity": "Medium",
+                  "description": (f"{pfad} deklariert Python-Abhaengigkeiten, aber im Ordner liegt kein Lockfile "
+                                  "(requirements.txt, poetry.lock, uv.lock, Pipfile.lock, pdm.lock). Trivy fs und "
+                                  "osv-scanner lesen keine pyproject.toml und setup.py: bekannte Luecken in den "
+                                  "Paketen bleiben unsichtbar. Abhilfe: Lockfile mit Hashes erzeugen und mit dem "
+                                  "Manifest einchecken, z. B. pip-compile --generate-hashes (siehe "
+                                  "scripts/lock-erneuern.sh in 106-devsecops)."),
+                  "file_path": pfad, "line": 1, "vuln_id_from_tool": "LOCKFILE-FEHLT",
+                  "unique_id_from_tool": hashlib.sha256(f"lockpflicht:{pfad}".encode()).hexdigest(),
+                  "static_finding": True, "dynamic_finding": False,
+              })
+          json.dump({"findings": funde}, open("lockpflicht-report.json", "w", encoding="utf-8"), indent=1)
+          # Marke immer "ja": auch ein leerer Bericht ist vollstaendig und schliesst behobene Funde im Reimport.
+          open("lockpflicht-report.json.vollstaendig", "w", encoding="utf-8").write("ja\n")
+          print(f"Lockfile-Pflicht: {len(kandidaten)} Manifeste geprueft, {len(funde)} ohne Lockfile")
+          for f in funde:
+              print(f"::warning file={f['file_path']}::{f['title']}")
+          if funde and os.environ.get("BLOCKIEREND", "") == "ja":
+              print("::error::lockpflicht_blockierend=ja: Manifest ohne Lockfile")
+              sys.exit(1)
+          PY
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        if: always()
+        with:
+          name: lockpflicht-report
+          path: |
+            lockpflicht-report.json
+            lockpflicht-report.json.vollstaendig
+
   sca-osv:
     name: SCA (osv-scanner)
     runs-on: [self-hosted, gitea-runner]
@@ -1603,7 +1717,7 @@ jobs:
           # --only-verified: die Verifikation sendet jeden Kandidaten an seinen Dienst und meldet sich bei URI-,
           # Datenbank- und FTP-Funden mit den gefundenen Zugangsdaten am Host aus dem Fund an, auch an internen.
           # Mit --no-verification liefert --only-verified nichts (Probe 14.12.2026). --no-update: keine
-          # Update-Pruefung bei GitHub. Alle Funde gehen als unverifiziert nach DefectDojo.
+          # Update-Pruefung bei GitHub. Damit ist jeder Fund unverifiziert und geht als Info nach DefectDojo (unten).
           set -uo pipefail
           rc=0
           timeout 900 trufflehog git file://. --branch HEAD --no-update --no-verification --json \
@@ -1614,11 +1728,37 @@ jobs:
           fi
           # Den Geheimwert (Raw, RawV2, SecretParts) ersetzt ein sha256: Artefakt und DefectDojo sehen nur, wo der
           # Fund steht, wie bei gitleaks --redact. Redacted (z.B. die AWS-Schluessel-ID) bleibt.
+          # Schwere (Hermes 18.12.2026, SEC-00004 bis SEC-00028: 25 Critical, alle unverifiziert und Fehlalarme):
+          # nur ein verifizierter Fund ist Critical. Er geht als "Trufflehog Scan" nach DefectDojo (Parser 2.40:
+          # Verified -> Critical) und ueber den Router als P1-Ticket. Ein unverifizierter Fund geht als Info in
+          # einen eigenen Bericht (Generic Findings Import) und erzeugt kein Ticket. Der Trufflehog-Scan-Bericht
+          # enthaelt damit nur Verifiziertes; sein Reimport schliesst die alten unverifizierten Funde.
           ZEITLIMIT=$([ "${rc}" -eq 124 ] && echo ja || echo nein) python3 - <<'PY'
           import hashlib, json, os, sys
+          SCHWERE_UNVERIFIZIERT = "Info"
           def weg(w):
               return "sha256:" + hashlib.sha256(json.dumps(w, sort_keys=True).encode()).hexdigest()
-          zeilen, kaputt = [], 0
+          def ort(f):
+              daten = (f.get("SourceMetadata") or {}).get("Data") or {}
+              quelle = next(iter(daten.values()), {}) if isinstance(daten, dict) and daten else {}
+              return quelle if isinstance(quelle, dict) else {}
+          def info(f):
+              o, det = ort(f), str(f.get("DetectorName") or "unbekannt")
+              datei, zeile, commit = str(o.get("file") or ""), int(o.get("line") or 0), str(o.get("commit") or "")
+              schluessel = json.dumps([det, datei, zeile, commit, f.get("Raw"), f.get("RawV2")], sort_keys=True)
+              return {
+                  "title": f"TruffleHog unverifiziert: {det} in {datei}"[:250],
+                  "severity": SCHWERE_UNVERIFIZIERT,
+                  "description": "\n".join([
+                      f"Detektor: {det}", f"Datei: {datei}:{zeile}", f"Commit: {commit}",
+                      f"Redacted: {f.get('Redacted') or ''}",
+                      "Unverifiziert: die Suite laeuft mit --no-verification. Kein Ticket; nur ein verifizierter"
+                      " Fund ist Critical."]),
+                  "file_path": datei, "line": zeile, "cwe": 798,
+                  "unique_id_from_tool": hashlib.sha256(schluessel.encode()).hexdigest(),
+                  "static_finding": True, "dynamic_finding": False,
+              }
+          verifiziert, unverifiziert, kaputt = [], [], 0
           for z in open("trufflehog-roh.json", encoding="utf-8", errors="replace"):
               if not z.strip():
                   continue
@@ -1627,18 +1767,27 @@ jobs:
               except json.JSONDecodeError:
                   kaputt += 1
                   continue
+              if not isinstance(f, dict) or "DetectorName" not in f:
+                  continue
               for k in ("Raw", "RawV2", "SecretParts"):
                   if f.get(k):
                       f[k] = weg(f[k])
-              zeilen.append(json.dumps(f, ensure_ascii=False))
-          open("trufflehog-report.json", "w", encoding="utf-8").write("".join(z + "\n" for z in zeilen))
-          print("TruffleHog:", len(zeilen), "Funde (unverifiziert),", kaputt, "unlesbare Zeilen")
+              if f.get("Verified") is True:
+                  verifiziert.append(json.dumps(f, ensure_ascii=False))
+              else:
+                  unverifiziert.append(info(f))
+          open("trufflehog-report.json", "w", encoding="utf-8").write("".join(z + "\n" for z in verifiziert))
+          json.dump({"findings": unverifiziert}, open("trufflehog-unverifiziert-report.json", "w", encoding="utf-8"),
+                    ensure_ascii=False)
+          print("TruffleHog:", len(verifiziert), "verifiziert (Critical),", len(unverifiziert),
+                "unverifiziert (Info),", kaputt, "unlesbare Zeilen")
           if os.environ["ZEITLIMIT"] == "ja":
               print("::warning::TruffleHog: Zeitlimit 15 min, Bericht unvollstaendig, DefectDojo schliesst nichts")
           elif kaputt:
               sys.exit(f"TruffleHog: {kaputt} Zeilen kein JSON")
           else:
               open("trufflehog-report.json.vollstaendig", "w").write("ja\n")
+              open("trufflehog-unverifiziert-report.json.vollstaendig", "w").write("ja\n")
           PY
           rm -f trufflehog-roh.json
       - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
@@ -1648,6 +1797,8 @@ jobs:
           path: |
             trufflehog-report.json
             trufflehog-report.json.vollstaendig
+            trufflehog-unverifiziert-report.json
+            trufflehog-unverifiziert-report.json.vollstaendig
 
   sast-gosec:
     name: SAST (gosec)
@@ -2763,8 +2914,8 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     needs: [secrets-gitleaks, sast-semgrep, sast-bandit, sca-trivy, iac-trivy-config, iac-checkov,
-            sast-shellcheck, sast-psscriptanalyzer, iac-hadolint, sca-osv, secrets-trufflehog, sast-gosec,
-            sast-cppcheck, sast-flawfinder, sca-govulncheck, sca-cargo-audit, sast-psalm, sast-spotbugs,
+            sast-shellcheck, sast-psscriptanalyzer, iac-hadolint, sca-osv, sca-lockpflicht, secrets-trufflehog,
+            sast-gosec, sast-cppcheck, sast-flawfinder, sca-govulncheck, sca-cargo-audit, sast-psalm, sast-spotbugs,
             sast-security-code-scan]
     # Standardbranch statt fest main (Hermes 25.11.2026, 301 laeuft auf master). Fehlt er im Ereignis: main.
     if: always() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch || 'main')
@@ -2811,7 +2962,9 @@ jobs:
           psscriptanalyzer-report.json|Generic Findings Import|PSScriptAnalyzer|sast-psscriptanalyzer
           hadolint-report.json|Hadolint Dockerfile check|Hadolint|iac-hadolint
           osv-report.json|OSV Scan|OSV-Scanner|sca-osv
+          lockpflicht-report.json|Generic Findings Import|Lockfile-Pflicht|sca-lockpflicht
           trufflehog-report.json|Trufflehog Scan|TruffleHog|secrets-trufflehog
+          trufflehog-unverifiziert-report.json|Generic Findings Import|TruffleHog unverifiziert|secrets-trufflehog
           gosec-report.json|Gosec Scanner|Gosec|sast-gosec
           cppcheck-report.json|SARIF|Cppcheck|sast-cppcheck
           flawfinder-report.json|SARIF|Flawfinder|sast-flawfinder
@@ -2860,13 +3013,17 @@ jobs:
               schliessen=false
               echo "::warning::${datei}: Bericht nicht als vollstaendig markiert, DefectDojo schliesst nichts"
             fi
+            # verified=true nur fuer den TruffleHog-Bericht: er enthaelt seit 18.12.2026 nur verifizierte Funde.
+            # Der Router macht aus einem Trufflehog-Scan-Fund ohne verified=true kein Ticket (Hermes 18.12.2026).
+            verifiziert=false
+            [ "${datei}" = trufflehog-report.json ] && verifiziert=true
             http=$(curl -sS -o /tmp/dd.json -w '%{http_code}' -X POST "${DD_URL}/api/v2/reimport-scan/" \
               -H "Authorization: Token ${DD_TOKEN}" \
               -F "scan_type=${scan_type}" -F "file=@${pfad}" -F "auto_create_context=true" \
               -F "product_type_name=${PRODUKT_TYP}" -F "product_name=${PRODUKT}" \
               -F "engagement_name=${ENGAGEMENT}" -F "test_title=${titel} (${ENGAGEMENT})" \
-              -F "minimum_severity=Info" -F "close_old_findings=${schliessen}" -F "active=true" -F "verified=false" \
-              -F "branch_tag=${BRANCH}" -F "commit_hash=${COMMIT}") || http=000
+              -F "minimum_severity=Info" -F "close_old_findings=${schliessen}" -F "active=true" \
+              -F "verified=${verifiziert}" -F "branch_tag=${BRANCH}" -F "commit_hash=${COMMIT}") || http=000
             if [ "${http}" = 200 ] || [ "${http}" = 201 ]; then
               geladen=$((geladen + 1))
               echo "${datei}: HTTP ${http} test_id=$(jq -r '.test_id // "?"' /tmp/dd.json) schliessen=${schliessen}"
@@ -3142,8 +3299,9 @@ jobs:
     runs-on: [self-hosted, gitea-runner]
     timeout-minutes: 10
     needs: [secrets-gitleaks, sast-semgrep, sast-bandit, sca-trivy, sca-kritisch, iac-trivy-config, iac-checkov,
-            sprachen, sast-shellcheck, sast-psscriptanalyzer, iac-hadolint, sca-osv, secrets-trufflehog,
-            sast-gosec, sast-cppcheck, sast-flawfinder, sca-govulncheck, sca-cargo-audit, sast-psalm, sast-spotbugs,
+            sprachen, sast-shellcheck, sast-psscriptanalyzer, iac-hadolint, sca-osv, sca-lockpflicht,
+            secrets-trufflehog, sast-gosec, sast-cppcheck, sast-flawfinder, sca-govulncheck, sca-cargo-audit,
+            sast-psalm, sast-spotbugs,
             sast-security-code-scan, sbom-syft, qualitaet, upload-defectdojo, upload-dependencytrack]
     if: always()
     steps:
@@ -3166,7 +3324,7 @@ jobs:
               print(f"{'ok ' if ok else 'ROT'} {job}: {r}")
               if not ok:
                   rot.append(f"{job}={r}")
-          erwartet = 25
+          erwartet = 26
           if len(needs) != erwartet:
               rot.append(f"needs hat {len(needs)} statt {erwartet} Eintraege")
           if rot:
