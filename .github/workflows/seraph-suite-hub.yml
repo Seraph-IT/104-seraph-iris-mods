@@ -2891,8 +2891,32 @@ jobs:
           TESTS_IN: ${{ inputs.tests_in }}
         run: |
           if [ -n "${BEFEHL}" ]; then
-            bash -euo pipefail -c "${BEFEHL}"
-            exit 0
+            # Null Tests sind rot (Hermes 26.12.2026): unittest unter 3.12, node --test, jest mit passWithNoTests,
+            # mocha und bats enden bei 0 Tests mit Exit 0. Die Ausgabe wird nach der Zusammenfassung des Laeufers
+            # gelesen. Rot nur, wenn eine Null-Zeile steht und keine Zeile mit mindestens einem Test.
+            # Ohne bekannte Zusammenfassung bleibt es beim Exit-Code (Test: tests/unit/scripts/test_hub_nulltests.py).
+            set +e
+            bash -euo pipefail -c "${BEFEHL}" 2>&1 | tee "${RUNNER_TEMP:-/tmp}/unit.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            [ "$rc" = 0 ] || exit "$rc"
+            python3 - "${RUNNER_TEMP:-/tmp}/unit.log" <<'NULLTESTS'
+          import re
+          import sys
+
+          text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+          NULL = (r"^Ran 0 tests\b", r"\bno tests ran\b", r"\bcollected 0 items\b", r"^(?:\u2139|#)?\s*tests 0$",
+                  r"^# pass 0$", r"^Tests:\s+0 total", r"\bNo tests found\b", r"\bNo test files found\b",
+                  r"^\s*0 passing\b", r"^1\.\.0$", r"\bNo tests executed\b", r"Tests Passed: 0, Failed: 0\b")
+          EINS = (r"^Ran [1-9]\d* tests?\b", r"\b[1-9]\d* passed\b", r"^(?:\u2139|#)?\s*tests [1-9]\d*$",
+                  r"^# pass [1-9]", r"^Tests:.*\b[1-9]\d* total", r"^\s*[1-9]\d* passing\b", r"^1\.\.[1-9]",
+                  r"Tests Passed: [1-9]", r"\b[1-9]\d* failed\b")
+          treffer = [m for m in NULL if re.search(m, text, re.I | re.M)]
+          if treffer and not any(re.search(m, text, re.I | re.M) for m in EINS):
+              print(f"::error::test_befehl lief ohne einen einzigen Test (Zusammenfassung: {treffer[0]}).")
+              sys.exit(1)
+          NULLTESTS
+            exit $?
           fi
           # Ohne test_befehl (Hermes 27.11.2026, devops .scratch/106-e2e-errors): bis dahin Exit 0, und in 106 und
           # 104 lief so kein einziger Test. Jetzt: ein eigener Workflow mit Testaufruf auf push und pull_request,
